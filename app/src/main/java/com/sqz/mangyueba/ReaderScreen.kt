@@ -311,9 +311,33 @@ private fun ReaderAxis(
         positioned = true
     }
 
+    // 放大状态：对整条 LazyColumn（长画轴）做统一缩放，上下页一起放大、自然衔接。
+    // scale/offset 施加在 LazyColumn 容器的 graphicsLayer 上，页与页相对关系完全保持，
+    // 不会重叠遮挡，也没有「覆盖层突然冒出」的突兀感。
     var scale by remember(flat) { mutableFloatStateOf(1f) }
     var offset by remember(flat) { mutableStateOf(Offset.Zero) }
     val zoomed = scale > ZoomLockThreshold
+
+    // 单击还原的平滑动画：缩放跟手实时，但「还原到 1f」走一段短动画，观感更丝滑。
+    var resetting by remember(flat) { mutableStateOf(false) }
+    LaunchedEffect(resetting) {
+        if (resetting) {
+            val from = scale
+            val fromOffset = offset
+            val steps = 8
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                // ease-out：减速逼近
+                val e = 1f - (1f - t) * (1f - t)
+                scale = from + (1f - from) * e
+                offset = Offset(fromOffset.x * (1f - e), fromOffset.y * (1f - e))
+                delay(12)
+            }
+            scale = 1f
+            offset = Offset.Zero
+            resetting = false
+        }
+    }
 
     val currentProgress by rememberUpdatedState(onProgress)
     val currentTocPage by rememberUpdatedState(onTocPage)
@@ -391,35 +415,47 @@ private fun ReaderAxis(
             .fillMaxSize()
             .background(Color.Black)
             .pointerInput(flat) {
-                detectTapGestures(
-                    onTap = { position ->
-                        if (position.x < size.width / 4f) {
-                            onToggleToc()
-                        } else {
-                            scale = 1f
-                            offset = Offset.Zero
-                        }
-                    }
-                )
-            }
-            .pointerInput(flat, zoomed) {
+                // 统一手势处理器：单击(还原/目录) + 双指缩放 + 单指拖动平移，共用一个
+                // awaitEachGesture，避免多个 pointerInput 之间的事件竞争导致单击失效。
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
                     var transformActive = false
+                    var zoomAtStart = scale
+                    var maxPointers = 1
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lastPos = downPos
                     var pressed = true
                     while (pressed) {
                         val event = awaitPointerEvent()
+                        val pointers = event.changes.count { it.pressed }
+                        maxPointers = max(maxPointers, pointers)
                         if (!transformActive) {
-                            transformActive = event.changes.count { it.pressed } >= 2 || zoomed
+                            transformActive = pointers >= 2 || zoomAtStart > 1f
                         }
                         if (transformActive) {
+                            // 双指首次落下：记录起始 scale（用于锚定缩放中心无需额外处理，
+                            // graphicsLayer 默认以中心缩放，天然平滑）
+                            if (pointers >= 2 && zoomAtStart <= 1f) {
+                                zoomAtStart = scale
+                            }
                             val newScale = (scale * event.calculateZoom()).coerceIn(1f, 4f)
                             val pan = event.calculatePan()
+                            // 单指时也累计位移，供手势结束后的「单击 vs 拖动」判定
+                            if (pointers == 1) {
+                                event.changes.firstOrNull { it.id == down.id }?.let { c ->
+                                    totalDx += c.position.x - lastPos.x
+                                    totalDy += c.position.y - lastPos.y
+                                    lastPos = c.position
+                                }
+                            }
                             if (newScale <= 1.001f) {
                                 scale = 1f
                                 offset = Offset.Zero
                             } else {
                                 scale = newScale
+                                // 平移限幅：按整屏尺寸，缩放越大可平移范围越大
                                 val maxX = (newScale - 1f) * size.width / 2f
                                 val maxY = (newScale - 1f) * size.height / 2f
                                 offset = Offset(
@@ -428,33 +464,40 @@ private fun ReaderAxis(
                                 )
                             }
                             event.changes.forEach { it.consume() }
+                        } else {
+                            // 未进入缩放：累计单指位移，供单击/左滑判定
+                            event.changes.firstOrNull { it.id == down.id }?.let { c ->
+                                totalDx += c.position.x - lastPos.x
+                                totalDy += c.position.y - lastPos.y
+                                lastPos = c.position
+                            }
                         }
                         pressed = event.changes.any { it.pressed }
                     }
-                }
-            }
-            .pointerInput(zoomed) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    var dx = 0f
-                    var dy = 0f
-                    var last = down.position
-                    var maxPointers = 1
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        maxPointers = max(maxPointers, event.changes.count { it.pressed })
-                        event.changes.firstOrNull { it.id == down.id }?.let { change ->
-                            val delta = change.position - last
-                            dx += delta.x
-                            dy += delta.y
-                            last = change.position
+
+                    // 手势结束后的判定：
+                    if (maxPointers == 1) {
+                        val dxPx = totalDx
+                        val dyPx = totalDy
+                        val isTap = abs(dxPx) < 8.dp.toPx() && abs(dyPx) < 8.dp.toPx()
+                        // 注意：这里不能用派生的 zoomed val（闭包捕获的是首次组合时的旧值），
+                        // 必须实时读取 scale 判断当前是否处于放大态。
+                        val currentlyZoomed = scale > ZoomLockThreshold
+                        if (isTap) {
+                            // 单击：放大态还原（走平滑动画），非放大态左侧唤目录
+                            if (currentlyZoomed) {
+                                resetting = true
+                            } else if (downPos.x < size.width / 4f) {
+                                onToggleToc()
+                            }
+                        } else if (!currentlyZoomed) {
+                            // 非放大态的单指滑动：判定左滑返回
+                            val isSwipe = dxPx < -80.dp.toPx() && abs(dxPx) > abs(dyPx) * 1.4f
+                            if (isSwipe) {
+                                leaveReader()
+                            }
                         }
-                        if (event.changes.none { it.pressed }) break
-                    }
-                    if (!zoomed && maxPointers == 1 && dx < -80.dp.toPx() &&
-                        abs(dx) > abs(dy) * 1.4f
-                    ) {
-                        leaveReader()
+                        // 放大态的单指拖动平移已在 transform 分支处理，这里无需动作
                     }
                 }
             }
@@ -465,15 +508,22 @@ private fun ReaderAxis(
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        // 整条长画轴统一缩放：页与页相对关系不变，上下页一起放大，
+                        // 以屏幕中心为缩放锚点，天然丝滑、无重叠、无遮挡。
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
                 userScrollEnabled = !zoomed
             ) {
                 items(pages, key = { it.globalIndex }) { page ->
                     PageItem(
                         pool = pool,
                         page = page,
-                        scale = scale,
-                        offset = offset,
                         density = density
                     )
                 }
@@ -500,8 +550,6 @@ private fun ReaderAxis(
 private fun PageItem(
     pool: VolumePool,
     page: FlatBook.GlobalPage,
-    scale: Float,
-    offset: Offset,
     density: androidx.compose.ui.unit.Density
 ) {
     val cacheKey = pool.cacheKey(page.volumeIndex, page.pageInVolume)
@@ -534,13 +582,7 @@ private fun PageItem(
                 contentDescription = null,
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(alpha)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    },
+                    .alpha(alpha),
                 contentScale = ContentScale.FillWidth,
                 filterQuality = FilterQuality.Medium
             )
