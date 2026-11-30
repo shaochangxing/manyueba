@@ -22,7 +22,10 @@ class PdfVolume(file: File, private val targetWidth: Int) : ComicVolume {
             for (index in 0 until renderer.pageCount) {
                 val page = renderer.openPage(index)
                 try {
-                    result.add(ReaderPage(page.width.coerceAtLeast(1), page.height.coerceAtLeast(1)))
+                    val pw = page.width.coerceAtLeast(1)
+                    val ph = page.height.coerceAtLeast(1)
+                    val (_, dh) = ComicRepository.displaySize(pw, ph, targetWidth)
+                    result.add(ReaderPage(pw, ph, dh))
                 } finally {
                     page.close()
                 }

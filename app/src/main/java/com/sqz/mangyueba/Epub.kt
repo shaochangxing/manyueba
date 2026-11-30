@@ -217,6 +217,7 @@ class EpubVolume(
     private var pages: List<ReaderPage>? = null
     private var entries: List<String> = emptyList()
     private var samples: List<Int> = emptyList()
+    private var heights: List<Int> = emptyList()
     private var closed = false
 
     override fun openPages(): List<ReaderPage> {
@@ -226,6 +227,7 @@ class EpubVolume(
         val result = ArrayList<ReaderPage>(meta.pages.size)
         val pageEntries = ArrayList<String>(meta.pages.size)
         val pageSamples = ArrayList<Int>(meta.pages.size)
+        val pageHeights = ArrayList<Int>(meta.pages.size)
         for (page in meta.pages) {
             val entry = zip.getEntry(page.entry) ?: continue
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -235,13 +237,16 @@ class EpubVolume(
                 continue
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue
-            result.add(ReaderPage(bounds.outWidth, bounds.outHeight))
+            val (dw, dh) = ComicRepository.displaySize(bounds.outWidth, bounds.outHeight, targetWidth)
+            result.add(ReaderPage(bounds.outWidth, bounds.outHeight, dh))
             pageEntries.add(page.entry)
             pageSamples.add(ComicRepository.sampleSizeFor(bounds.outWidth, targetWidth))
+            pageHeights.add(dh)
         }
         synchronized(lock) {
             entries = pageEntries
             samples = pageSamples
+            heights = pageHeights
             pages = result
         }
         return result
@@ -251,10 +256,12 @@ class EpubVolume(
         openPages()
         val entryName: String
         val sample: Int
+        val displayHeight: Int
         synchronized(lock) {
             if (closed) return null
             entryName = entries.getOrNull(index) ?: return null
             sample = samples.getOrNull(index) ?: 1
+            displayHeight = heights.getOrNull(index) ?: return null
         }
         return try {
             val entry = zip.getEntry(entryName) ?: return null
@@ -262,7 +269,18 @@ class EpubVolume(
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            zip.getInputStream(entry).use { BitmapFactory.decodeStream(it, null, options) }
+            val decoded = zip.getInputStream(entry).use {
+                BitmapFactory.decodeStream(it, null, options)
+            } ?: return null
+            // 采样后仍可能与占位尺寸有 1~2px 误差，精确缩放到位，杜绝布局跳动
+            val dw = targetWidth
+            if (decoded.width == dw && decoded.height == displayHeight) {
+                decoded
+            } else {
+                val scaled = Bitmap.createScaledBitmap(decoded, dw, displayHeight, true)
+                if (scaled !== decoded) decoded.recycle()
+                scaled
+            }
         } catch (_: Exception) {
             null
         }

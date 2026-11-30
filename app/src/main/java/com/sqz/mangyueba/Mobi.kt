@@ -143,7 +143,10 @@ class MobiVolume(file: File, private val targetWidth: Int) : ComicVolume {
     }
 
     override fun openPages(): List<ReaderPage> = synchronized(lock) {
-        ensurePages().map { ReaderPage(it.width, it.height) }
+        ensurePages().map {
+            val (_, dh) = ComicRepository.displaySize(it.width, it.height, targetWidth)
+            ReaderPage(it.width, it.height, dh)
+        }
     }
 
     override fun decode(index: Int): Bitmap? {
@@ -170,10 +173,19 @@ class MobiVolume(file: File, private val targetWidth: Int) : ComicVolume {
             inSampleSize = image.sampleSize
             inPreferredConfig = Bitmap.Config.RGB_565
         }
-        return try {
+        val decoded = try {
             BitmapFactory.decodeByteArray(data, 0, data.size, options)
         } catch (_: Exception) {
             null
+        } ?: return null
+        // 采样后与占位尺寸可能有误差，精确缩放到位
+        val (dw, dh) = ComicRepository.displaySize(image.width, image.height, targetWidth)
+        return if (decoded.width == dw && decoded.height == dh) {
+            decoded
+        } else {
+            val scaled = Bitmap.createScaledBitmap(decoded, dw, dh, true)
+            if (scaled !== decoded) decoded.recycle()
+            scaled
         }
     }
 

@@ -10,14 +10,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
-/** 阅读器里的一页：只需要宽高，位图在真正显示时按目标宽度解码。 */
-data class ReaderPage(val width: Int, val height: Int)
+/**
+ * 阅读器里的一页。
+ *
+ * [width]/[height] 是原图像素尺寸；[displayHeight] 是按目标宽度等比缩放后、
+ * 用于占位的精确展示高度（像素）。布局用 [displayHeight] 固定高度，
+ * 位图也按同一尺寸精确解码，保证图片出现前后页面高度零变化 → 滚动不跳动。
+ */
+data class ReaderPage(val width: Int, val height: Int, val displayHeight: Int)
 
 /** 支持的漫画格式；同名多格式并存时按声明顺序优先（EPUB > PDF > MOBI）。 */
 enum class ComicFormat(vararg val extensions: String) {
@@ -106,12 +113,26 @@ class ComicRepository(context: Context) {
     private val appContext = context.applicationContext
     private val cacheDir = File(appContext.cacheDir, "comic").apply { mkdirs() }
     private val coverDir = File(appContext.cacheDir, "covers").apply { mkdirs() }
+
+    /**
+     * 页位图磁盘二级缓存：把解码后的页按目标宽度编码为 JPEG 落盘。
+     * 内存 LruCache 只是第一层，快速滑动/反复翻页时从磁盘读，避免重复解析原文件
+     * 与无谓的 CPU 消耗，同时把内存占用压在低位。
+     */
+    private val pageCacheDir = File(appContext.cacheDir, "pages").apply { mkdirs() }
+    private val pageSizeDir = File(appContext.cacheDir, "pagesizes").apply { mkdirs() }
     private val epubMetaCache = object : LruCache<String, EpubMeta>(8) {}
     private val nameCache = ConcurrentHashMap<String, String>()
     private val copyLocks = ConcurrentHashMap<String, Any>()
-    private val prefetching = ConcurrentHashMap<String, Boolean>()
     private val coverPreloading = ConcurrentHashMap<String, Boolean>()
     private val pageCountCache = ConcurrentHashMap<String, Int>()
+
+    /**
+     * 页尺寸进程级缓存：uri → 页尺寸列表。
+     * FlatBook 预扫描与 VolumePool 实际解码共享同一份尺寸，避免对同一卷
+     * 反复读取图片 bounds（EPUB 每次读 bounds 都要解压 zip 条目头部，开销大）。
+     */
+    private val pageSizeCache = ConcurrentHashMap<String, List<ReaderPage>>()
 
     // 目录页数的磁盘缓存：uri -> 总页数，跨进程重启复用，避免每次打开都逐卷解析
     private val tocFile = File(appContext.cacheDir, "toc_pages.json")
@@ -163,6 +184,76 @@ class ComicRepository(context: Context) {
             ComicFormat.EPUB -> EpubVolume(file, targetWidth, epubMeta(uri))
             ComicFormat.PDF -> PdfVolume(file, targetWidth)
             ComicFormat.MOBI -> MobiVolume(file, targetWidth)
+        }
+    }
+
+    /**
+     * 打开一卷并读取页尺寸列表，结果按 uri 缓存（跨 FlatBook / VolumePool 复用）。
+     * 三级缓存：进程内存 → 磁盘 JSON（存原图宽高，跨重启复用）→ 真正读图片 bounds。
+     * 磁盘缓存让「首次打开」也能跳过逐页解压读 bounds，显著缩短冷启动加载时间。
+     */
+    fun openPagesCached(uri: Uri, targetWidth: Int): List<ReaderPage> {
+        val key = uri.toString()
+        pageSizeCache[key]?.let { return it }
+        // 磁盘缓存：命中则用当前 targetWidth 重算 displayHeight
+        readPageSizeCache(uri, targetWidth)?.let { cached ->
+            pageSizeCache[key] = cached
+            return cached
+        }
+        val result = try {
+            openVolume(uri, targetWidth).use { it.openPages() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (result.isNotEmpty()) {
+            pageSizeCache[key] = result
+            writePageSizeCache(uri, result)
+        }
+        return result
+    }
+
+    /** 页尺寸磁盘缓存文件路径：uri 哈希。 */
+    private fun pageSizeFile(uri: Uri): File =
+        File(pageSizeDir, hash(uri.toString()) + ".json")
+
+    /** 从磁盘读页尺寸缓存：JSON [[w,h],...]，用 targetWidth 重算 displayHeight。 */
+    private fun readPageSizeCache(uri: Uri, targetWidth: Int): List<ReaderPage>? {
+        val file = pageSizeFile(uri)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            val arr = JSONArray(file.readText())
+            val list = ArrayList<ReaderPage>(arr.length())
+            for (i in 0 until arr.length()) {
+                val pair = arr.getJSONArray(i)
+                val w = pair.optInt(0, 0)
+                val h = pair.optInt(1, 0)
+                if (w <= 0 || h <= 0) continue
+                val dh = displaySize(w, h, targetWidth).second
+                list.add(ReaderPage(w, h, dh))
+            }
+            if (list.isEmpty()) null else list
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 把页尺寸写盘（存原图宽高，displayHeight 由读取时按 targetWidth 重算）。 */
+    private fun writePageSizeCache(uri: Uri, pages: List<ReaderPage>) {
+        try {
+            val arr = JSONArray()
+            for (p in pages) {
+                arr.put(JSONArray().put(p.width).put(p.height))
+            }
+            val tmp = File(pageSizeDir, hash(uri.toString()) + ".tmp")
+            tmp.writeText(arr.toString())
+            val target = pageSizeFile(uri)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // 写盘失败只影响下次启动的缓存命中
         }
     }
 
@@ -225,11 +316,9 @@ class ComicRepository(context: Context) {
             }
         }
         val count = withContext(Dispatchers.IO) {
-            try {
-                openVolume(uri, targetWidth).use { it.openPages().size }
-            } catch (_: Exception) {
-                null
-            }
+            // 复用页尺寸缓存，避免与 FlatBook 预扫描重复读 bounds
+            val sizes = openPagesCached(uri, targetWidth)
+            if (sizes.isNotEmpty()) sizes.size else null
         }
         if (count != null) {
             pageCountCache[key] = count
@@ -313,28 +402,34 @@ class ComicRepository(context: Context) {
         }
     }
 
-    /** 提前解码相邻卷的第一页，结果写入全局位图缓存。 */
-    fun prefetchFirstPage(uri: Uri, targetWidth: Int, scope: CoroutineScope) {
-        val key = cacheKey(uri, 0)
-        if (ComicBitmapCache.get(key) != null) return
-        if (prefetching.putIfAbsent(key, true) != null) return
-        scope.launch(Dispatchers.IO) {
-            try {
-                val volume = openVolume(uri, targetWidth)
-                try {
-                    volume.decode(0)?.let { ComicBitmapCache.put(key, it) }
-                } finally {
-                    try {
-                        volume.close()
-                    } catch (_: Exception) {
-                        // 忽略关闭失败
-                    }
-                }
-            } catch (_: Exception) {
-                // 相邻卷暂时不可读时忽略，不影响当前阅读
-            } finally {
-                prefetching.remove(key)
+    /** 页位图磁盘缓存文件路径：uri 哈希 + 页号。 */
+    private fun pageCacheFile(uri: Uri, page: Int): File =
+        File(pageCacheDir, "${hash(uri.toString())}_$page.jpg")
+
+    /** 从磁盘读页缓存（已按目标宽度编码）；未命中返回 null。 */
+    fun readPageCache(uri: Uri, page: Int): Bitmap? {
+        val file = pageCacheFile(uri, page)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            BitmapFactory.decodeFile(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 把解码后的页编码为 JPEG 落盘；失败只影响下次命中，不影响本次显示。 */
+    fun writePageCache(uri: Uri, page: Int, bitmap: Bitmap) {
+        try {
+            val tmp = File(pageCacheDir, "${hash(uri.toString())}_$page.tmp")
+            tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            val target = pageCacheFile(uri, page)
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
             }
+        } catch (_: Exception) {
+            // 写盘失败不影响显示
         }
     }
 
@@ -345,6 +440,17 @@ class ComicRepository(context: Context) {
             var sample = 1
             while (width / (sample * 2) >= targetWidth) sample *= 2
             return sample
+        }
+
+        /**
+         * 原图按 [targetWidth] 等比缩放后的展示尺寸（像素），用于占位与精确解码，
+         * 保证图片出现前后高度不变。
+         */
+        fun displaySize(width: Int, height: Int, targetWidth: Int): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return 1 to 1
+            val w = targetWidth.coerceAtLeast(1)
+            val h = (height.toLong() * w / width).toInt().coerceAtLeast(1)
+            return w to h
         }
 
         private fun hash(value: String): String {

@@ -5,6 +5,8 @@ import android.net.Uri
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,7 +18,6 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,13 +25,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,24 +40,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
@@ -66,6 +65,9 @@ import kotlin.math.max
 
 /** 缩放超过该比例才接管单指拖动；轻微误触的缩放不应让列表无法滚动。 */
 private const val ZoomLockThreshold = 1.05f
+
+/** 图片交叉淡入时长，短到几乎无感，又足以消除灰块硬切。 */
+private const val FadeInMillis = 120
 
 @Composable
 fun ReaderScreen(
@@ -77,64 +79,69 @@ fun ReaderScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var volumeIndex by rememberSaveable(book.id) {
-        mutableStateOf(book.volumeIndex.coerceIn(0, book.uris.lastIndex))
-    }
-    var startPage by rememberSaveable(book.id) { mutableStateOf(book.pageIndex) }
 
-    var volume by remember(book.id) { mutableStateOf<PreparedVolume?>(null) }
-    var prepared by remember(book.id) { mutableStateOf<PreparedVolume?>(null) }
-    var failed by remember(book.id) { mutableStateOf(false) }
-
-    // 章节目录状态：开关、各卷名称、各卷总页数、各卷已读页（0 基）
     var tocOpen by rememberSaveable(book.id) { mutableStateOf(false) }
     var labels by remember(book.id) { mutableStateOf<Map<Int, String>>(emptyMap()) }
     var pageCounts by remember(book.id) { mutableStateOf<Map<Int, Int>>(emptyMap()) }
     var pageMemory by remember(book.id) { mutableStateOf<Map<Int, Int>>(emptyMap()) }
 
-    // 异步打开当前卷：首次进入，或切到尚未预开的卷时
-    LaunchedEffect(volumeIndex, book.id) {
-        if (volume?.index == volumeIndex) return@LaunchedEffect
-        failed = false
-        val s = VolumeSession(
-            repository,
-            Uri.parse(book.uris[volumeIndex.coerceIn(0, book.uris.lastIndex)]),
-            targetWidth,
-            scope
-        )
+    // 扁平化整本书 + 卷会话池：先扫当前卷立即显示，后台再补全其余卷
+    var flat by remember(book.id) { mutableStateOf<FlatBook?>(null) }
+    val pool = remember(book.id) {
+        VolumePool(repository, book.uris, targetWidth, scope)
+    }
+    var failed by remember(book.id) { mutableStateOf(false) }
+
+    // 扫描进度版本号：后台每补全一卷自增一次，触发重组让列表自然延伸
+    var scanVersion by remember(book.id) { mutableStateOf(0) }
+
+    // 当前正在看的卷（响应式，滚动跨卷时实时更新，用于目录高亮）
+    var currentVolume by remember(book.id) { mutableStateOf(book.volumeIndex.coerceIn(0, book.uris.lastIndex)) }
+
+    // 目录跳转的目标全局页（响应式，目录点击设置，ReaderAxis 消费后滚动到位）
+    var jumpTarget by remember(book.id) { mutableStateOf<Int?>(null) }
+
+    // 渐进式预扫描：先扫「0..当前卷(+下一卷缓冲)」立即显示，再后台升序补全其余卷。
+    // 多扫一卷作为「向下滚动」的缓冲：若退出位置恰在当前卷最后一页，定位到该页时
+    // 后面已有下一卷的内容，不会被 LazyColumn 贴底 clamp，从而避免「重开无法下滚」。
+    LaunchedEffect(book.id) {
+        val built = FlatBook(repository, book.uris, targetWidth)
+        val current = book.volumeIndex.coerceIn(0, book.uris.lastIndex)
+        val last = book.uris.lastIndex
+        // 首屏：升序扫到当前卷 + 下一卷（若存在），立即交付显示
+        val firstEnd = (current + 1).coerceAtMost(last)
         try {
-            val p = s.open()
-            volume = PreparedVolume(volumeIndex, s, p)
+            built.scanUpTo(firstEnd)
         } catch (_: Exception) {
-            s.close()
             failed = true
+            return@LaunchedEffect
+        }
+        if (built.totalPages == 0) {
+            failed = true
+            return@LaunchedEffect
+        }
+        flat = built
+
+        // 后台补全：升序扫完剩余卷，逐卷触发重组
+        for (vi in (firstEnd + 1)..last) {
+            withContext(Dispatchers.IO) {
+                try {
+                    built.scanVolume(vi)
+                } catch (_: Exception) {
+                    // 单卷解析失败不影响其它卷
+                }
+            }
+            scanVersion++
         }
     }
 
-    // 当前卷打开后，后台预开下一卷：文件复制/解析/页尺寸提前完成，切卷零等待
-    LaunchedEffect(volumeIndex, volume != null, book.id) {
-        if (volume == null) return@LaunchedEffect
-        val next = volumeIndex + 1
-        if (next > book.uris.lastIndex || prepared?.index == next) return@LaunchedEffect
-        prepared?.session?.close()
-        prepared = null
-        val s = VolumeSession(repository, Uri.parse(book.uris[next]), targetWidth, scope)
-        try {
-            val p = s.open()
-            prepared = PreparedVolume(next, s, p)
-            // 顺手预解码下一卷首页，切过去后首帧即出图
-            s.decodeAsync(0)
-            Log.i("MangYueBa", "prepared next volume $next pages=${p.size}")
-        } catch (_: Exception) {
-            s.close()
-        }
+    // 冷启动进入时的全局起始页：由上次读到的卷+页换算（flat 就绪后生效）
+    val initialGlobal = remember(book.id, flat) {
+        flat?.globalIndex(book.volumeIndex, book.pageIndex) ?: 0
     }
 
     DisposableEffect(book.id) {
-        onDispose {
-            volume?.session?.close()
-            prepared?.session?.close()
-        }
+        onDispose { pool.close() }
     }
 
     LaunchedEffect(failed) {
@@ -144,76 +151,95 @@ fun ReaderScreen(
         }
     }
 
-    // 后台准备目录：条目名称 + 每卷总页数（解析失败或 DRM 受限的卷显示 "?"）
-    LaunchedEffect(book.id) {
-        labels = withContext(Dispatchers.IO) {
-            book.uris.mapIndexed { index, uriString ->
-                index to ComicNaming.volumeLabel(repository.displayName(Uri.parse(uriString)))
+    // 后台准备目录条目名称（只需一次，flat 就绪即可）
+    LaunchedEffect(book.id, flat) {
+        val f = flat ?: return@LaunchedEffect
+        if (labels.isEmpty()) {
+            labels = withContext(Dispatchers.IO) {
+                book.uris.mapIndexed { index, uriString ->
+                    index to ComicNaming.volumeLabel(repository.displayName(Uri.parse(uriString)))
+                }
+            }.toMap()
+        }
+    }
+
+    // 每卷总页数：已扫描的卷用扁平化结果（精确），未扫描的卷用 pageCount 兜底（磁盘缓存，O(1)）。
+    // 响应 scanVersion，后台每补全一卷就刷新一次。
+    LaunchedEffect(book.id, flat, scanVersion) {
+        val f = flat ?: return@LaunchedEffect
+        f.ranges.forEachIndexed { index, range ->
+            if (range.count > 0) {
+                pageCounts = pageCounts + (index to range.count)
             }
-        }.toMap()
-        book.uris.forEachIndexed { index, uriString ->
-            if (pageCounts[index] == null) {
-                repository.pageCount(Uri.parse(uriString), targetWidth)?.let { count ->
-                    pageCounts = pageCounts + (index to count)
+        }
+        // 未扫描卷用 pageCount 兜底，让目录能立即显示「已读/总页」
+        withContext(Dispatchers.IO) {
+            for (index in book.uris.indices) {
+                if (!f.isScanned(index) && pageCounts[index] == null) {
+                    repository.pageCount(Uri.parse(book.uris[index]), targetWidth)?.let { count ->
+                        pageCounts = pageCounts + (index to count)
+                    }
                 }
             }
         }
     }
 
-    // 持久化进度（恢复滚动位置用）；目录“已读”单独按看到的最深一页记录
     val recordProgress: (Int, Int) -> Unit = { volume, page ->
         onProgress(volume, page)
     }
 
-    // 切卷：优先换用已预开的卷（同一帧生效、零等待），否则置空走异步打开
-    val switchTo: (Int, Int) -> Unit = { index, page ->
-        if (index != volumeIndex && index in book.uris.indices) {
-            val target = page.coerceIn(0, ((pageCounts[index] ?: 1) - 1).coerceAtLeast(0))
-            val ready = prepared?.takeIf { it.index == index }
-            val old = volume
-            if (ready != null) {
-                prepared = null
-                volume = ready
-                Log.i("MangYueBa", "switch volume ${volumeIndex} -> $index (prepared)")
-            } else {
-                volume = null
-                Log.i("MangYueBa", "switch volume ${volumeIndex} -> $index")
-            }
-            old?.session?.close()
-            startPage = target
-            volumeIndex = index
-            pageMemory = pageMemory + (index to target)
-            onProgress(index, target)
+    // 目录点击某一卷时，视图应定位到的全局页（三态进度语义）：
+    // - 已读完的卷 → 该卷首页（从头再翻），但"已读完"进度不变
+    // - 未读完的卷 → 记录的进度页
+    // - 未打开的卷 → 首页
+    val tocGlobalTarget: (Int) -> Int = { index ->
+        val f = flat
+        if (f == null) {
+            0
+        } else {
+            val total = pageCounts[index]
+            val mem = pageMemory[index]
+            val pageInVolume =
+                if (total != null && mem != null && mem >= total - 1) 0 else (mem ?: 0)
+            f.globalIndex(index, pageInVolume)
         }
     }
 
     BackHandler { onBack() }
 
-    val loaded = volume
+    val ready = flat
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        if (loaded == null) {
-            Box(Modifier.fillMaxSize().background(Color.Black))
-        } else {
-            key(loaded.session) {
-                ReaderPager(
-                    book = book,
-                    repository = repository,
-                    scope = scope,
-                    session = loaded.session,
-                    volumeUri = loaded.session.uri,
-                    volumeIndex = loaded.index,
-                    pages = loaded.pages,
-                    startPage = startPage,
-                    targetWidth = targetWidth,
-                    onProgress = recordProgress,
-                    onTocPage = { volume, page ->
-                        pageMemory = pageMemory + (volume to page)
-                    },
-                    onBack = onBack,
-                    onToggleToc = { tocOpen = !tocOpen },
-                    onNextVolume = { switchTo(volumeIndex + 1, 0) }
+        if (ready == null) {
+            // 预扫描全书期间的加载态
+            Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                Text(
+                    text = "正在打开…",
+                    color = Color(0xFF9A9AA2),
+                    fontSize = 14.sp
                 )
             }
+        } else if (ready.totalPages == 0) {
+            Box(Modifier.fillMaxSize().background(Color.Black))
+        } else {
+            ReaderAxis(
+                flat = ready,
+                pool = pool,
+                scanVersion = scanVersion,
+                startGlobal = initialGlobal,
+                jumpTarget = jumpTarget,
+                onJumpConsumed = { jumpTarget = null },
+                onCurrentVolumeChange = { currentVolume = it },
+                onProgress = recordProgress,
+                onTocPage = { volume, page ->
+                    // 每卷已读进度单调递增：向上回翻不回退
+                    val prev = pageMemory[volume] ?: -1
+                    if (page > prev) {
+                        pageMemory = pageMemory + (volume to page)
+                    }
+                },
+                onBack = onBack,
+                onToggleToc = { tocOpen = !tocOpen }
+            )
         }
         if (tocOpen) {
             TocOverlay(
@@ -222,47 +248,71 @@ fun ReaderScreen(
                 },
                 pageCounts = pageCounts,
                 pageMemory = pageMemory,
-                currentIndex = volumeIndex,
+                currentIndex = currentVolume,
                 fallbackPage = book.pageIndex,
                 onSelect = { index ->
                     tocOpen = false
-                    switchTo(index, pageMemory[index] ?: 0)
+                    val f = flat
+                    if (f == null) {
+                        jumpTarget = null
+                    } else if (f.isScanned(index)) {
+                        jumpTarget = tocGlobalTarget(index)
+                    } else {
+                        // 目标卷尚未扫描：后台补扫到该卷后再跳
+                        scope.launch {
+                            withContext(Dispatchers.IO) { f.scanUpTo(index) }
+                            scanVersion++
+                            jumpTarget = tocGlobalTarget(index)
+                        }
+                    }
                 },
                 onDismiss = { tocOpen = false }
             )
         }
     }
 
-    // 目录打开时返回键先收起目录（后注册的 BackHandler 优先）
     if (tocOpen) {
         BackHandler { tocOpen = false }
     }
 }
 
 @Composable
-private fun ReaderPager(
-    book: LibraryBook,
-    repository: ComicRepository,
-    scope: CoroutineScope,
-    session: VolumeSession,
-    volumeUri: Uri,
-    volumeIndex: Int,
-    pages: List<ReaderPage>,
-    startPage: Int,
-    targetWidth: Int,
+private fun ReaderAxis(
+    flat: FlatBook,
+    pool: VolumePool,
+    scanVersion: Int,
+    startGlobal: Int,
+    jumpTarget: Int?,
+    onJumpConsumed: () -> Unit,
+    onCurrentVolumeChange: (Int) -> Unit,
     onProgress: (volume: Int, page: Int) -> Unit,
     onTocPage: (volume: Int, page: Int) -> Unit,
     onBack: () -> Unit,
-    onToggleToc: () -> Unit,
-    onNextVolume: () -> Unit
+    onToggleToc: () -> Unit
 ) {
-    val listState = remember(volumeUri) {
-        LazyListState(
-            firstVisibleItemIndex = startPage.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
-        )
+    val density = LocalDensity.current
+    // 用空状态初始化，避免在「首屏部分卷已扫、后续卷未扫」时把 firstVisibleItemIndex
+    // 锁死在当时的列表末尾（退出位置在最后一页时，会导致后续卷补全后无法向下滚动）。
+    val listState = remember { LazyListState() }
+
+    // 初始定位：等「目标页后面已有内容」（目标页不再是列表末尾）或「全书扫完」后再定位。
+    // 原因：scrollToItem 定位到列表末尾会被 LazyColumn 贴底 clamp，且列表后续增长时
+    // 滚动范围不会正确刷新，导致「最后一页重开无法向下滚」。等目标页后有内容再定位，
+    // 就能彻底避开这个 clamp。
+    var positioned by remember { mutableStateOf(false) }
+    LaunchedEffect(flat, scanVersion) {
+        if (positioned) return@LaunchedEffect
+        val total = flat.totalPages
+        if (total == 0) return@LaunchedEffect
+        val g = startGlobal.coerceIn(0, total - 1)
+        // 目标页仍顶着列表末尾、且后面还有卷没扫完 → 继续等列表增长
+        if (g >= total - 1 && !flat.fullyScanned) return@LaunchedEffect
+        listState.scrollToItem(g)
+        positioned = true
     }
-    var scale by remember(volumeUri) { mutableFloatStateOf(1f) }
-    var offset by remember(volumeUri) { mutableStateOf(Offset.Zero) }
+
+    var scale by remember(flat) { mutableFloatStateOf(1f) }
+    var offset by remember(flat) { mutableStateOf(Offset.Zero) }
     val zoomed = scale > ZoomLockThreshold
 
     val currentProgress by rememberUpdatedState(onProgress)
@@ -270,77 +320,68 @@ private fun ReaderPager(
     val currentBack by rememberUpdatedState(onBack)
 
     fun leaveReader() {
-        currentProgress(volumeIndex, listState.firstVisibleItemIndex)
+        val g = listState.firstVisibleItemIndex
+        currentProgress(flat.volumeOf(g), flat.pages[g].pageInVolume)
         currentBack()
     }
 
     BackHandler { leaveReader() }
 
+    // 消费目录跳转：滚动到目标全局页
+    LaunchedEffect(jumpTarget) {
+        if (jumpTarget != null) {
+            listState.scrollToItem(jumpTarget)
+            onJumpConsumed()
+        }
+    }
+
+    // 进度持久化 + 当前卷追踪：
+    // - onCurrentVolumeChange 立即更新（轻量内存状态，目录高亮用）
+    // - currentProgress 防抖：滚动停止 300ms 后才落盘（写 SharedPreferences 是全库 JSON 序列化，较重）
     LaunchedEffect(listState) {
         snapshotFlow {
-            val info = listState.layoutInfo
-            listState.firstVisibleItemIndex to (info.visibleItemsInfo.lastOrNull()?.index ?: 0)
+            val g = listState.firstVisibleItemIndex
+            val p = flat.pages.getOrNull(g)
+            (p?.volumeIndex ?: 0) to (p?.pageInVolume ?: 0)
         }
             .distinctUntilChanged()
-            .collect { (first, lastVisible) ->
-                // 写 SharedPreferences 会解析/序列化整库 JSON，不能放在滚动期间的主线程上
-                withContext(Dispatchers.IO) { currentProgress(volumeIndex, first) }
-                // 目录“已读”按看到的最深一页记录，读到卷尾时正好等于总页数
-                currentTocPage(volumeIndex, maxOf(first, lastVisible))
+            .collectLatest { (volume, page) ->
+                onCurrentVolumeChange(volume)
+                delay(300)
+                withContext(Dispatchers.IO) { currentProgress(volume, page) }
             }
     }
 
-    var userScrolled by remember(volumeUri) { mutableStateOf(false) }
+    // 目录"已读"按看到的最深一页记录（向下读时最深可见页即读到进度）
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (scrolling) userScrolled = true
-        }
-    }
-
-    // 预载上下相邻页，并在接近卷尾时预载下一卷首页
-    LaunchedEffect(listState, pages, session) {
         snapshotFlow {
             val info = listState.layoutInfo
-            listState.firstVisibleItemIndex to (info.visibleItemsInfo.lastOrNull()?.index ?: 0)
+            val first = listState.firstVisibleItemIndex
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: first
+            max(first, last)
         }
             .distinctUntilChanged()
-            .collectLatest { (first, last) ->
-                // 只预载紧邻的下一页/上一页；滚动中大量并行解码会挤占主线程的 CPU 时间
-                val targets = listOf(first - 1, last + 1)
-                    .filter { it in pages.indices }
-                if (targets.isNotEmpty()) {
-                    withContext(Dispatchers.IO) {
-                        targets.forEach { session.decodeAsync(it) }
-                    }
-                }
-                if (first >= pages.size - 4) {
-                    book.uris.getOrNull(volumeIndex + 1)?.let { next ->
-                        repository.prefetchFirstPage(Uri.parse(next), targetWidth, scope)
-                    }
-                }
+            .collect { deepest ->
+                val p = flat.pages.getOrNull(deepest) ?: return@collect
+                currentTocPage(p.volumeIndex, p.pageInVolume)
             }
     }
 
-    // 读完当前卷最后一页后自动进入下一卷
-    LaunchedEffect(listState, pages, volumeIndex) {
-        if (volumeIndex >= book.uris.lastIndex || pages.size <= 1) return@LaunchedEffect
+    // 预载：可见页前后各 2 页，跨卷也一并预解码；并发 fire-and-forget，
+    // 不阻塞滚动，也不取消进行中的解码（collect 而非 collectLatest）
+    LaunchedEffect(listState, flat) {
         snapshotFlow {
             val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            last != null && last.index == pages.lastIndex &&
-                last.offset + last.size <= info.viewportEndOffset + 1
+            val first = listState.firstVisibleItemIndex
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: first
+            first to last
         }
             .distinctUntilChanged()
-            .collect { atEnd ->
-                if (atEnd && (userScrolled || pages.size <= 3)) {
-                    delay(900)
-                    val info = listState.layoutInfo
-                    val last = info.visibleItemsInfo.lastOrNull()
-                    if (last != null && last.index == pages.lastIndex &&
-                        last.offset + last.size <= info.viewportEndOffset + 1
-                    ) {
-                        onNextVolume()
-                    }
+            .collect { (first, last) ->
+                val targets = (first - 2..last + 2).filter { it in 0 until flat.totalPages }
+                for (g in targets) {
+                    val p = flat.pages[g]
+                    pool.prefetch(p.volumeIndex, p.pageInVolume)
                 }
             }
     }
@@ -349,10 +390,9 @@ private fun ReaderPager(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(volumeUri) {
+            .pointerInput(flat) {
                 detectTapGestures(
                     onTap = { position ->
-                        // 轻点左侧 1/4 唤出/收起章节目录；其余区域轻点还原缩放
                         if (position.x < size.width / 4f) {
                             onToggleToc()
                         } else {
@@ -362,10 +402,7 @@ private fun ReaderPager(
                     }
                 )
             }
-            .pointerInput(volumeUri) {
-                // 只有双指，或已经放大到一定比例时，才接管拖动/缩放。
-                // detectTransformGestures 在单指也会消费事件，会和 LazyColumn 的滚动抢手势，
-                // 斜向滑动时会出现"滑不动"；这里显式避免单指抢占。
+            .pointerInput(flat, zoomed) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     var transformActive = false
@@ -373,9 +410,7 @@ private fun ReaderPager(
                     while (pressed) {
                         val event = awaitPointerEvent()
                         if (!transformActive) {
-                            transformActive =
-                                event.changes.count { it.pressed } >= 2 ||
-                                    scale > ZoomLockThreshold
+                            transformActive = event.changes.count { it.pressed } >= 2 || zoomed
                         }
                         if (transformActive) {
                             val newScale = (scale * event.calculateZoom()).coerceIn(1f, 4f)
@@ -424,48 +459,88 @@ private fun ReaderPager(
                 }
             }
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offset.x
-                    translationY = offset.y
-                    transformOrigin = TransformOrigin(0.5f, 0.5f)
-                },
-            userScrollEnabled = !zoomed
-        ) {
-            itemsIndexed(pages, key = { index, _ -> index }) { index, page ->
-                PageItem(session = session, page = page, index = index)
+        // 用 scanVersion 作为响应式信号：后台每补全一卷，这里就重新读取最新的 pages 快照，
+        // 让 LazyColumn 自然向末尾延伸，滚动位置（listState）保持不变。
+        val pages = remember(flat, scanVersion) { flat.pages }
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = !zoomed
+            ) {
+                items(pages, key = { it.globalIndex }) { page ->
+                    PageItem(
+                        pool = pool,
+                        page = page,
+                        scale = scale,
+                        offset = offset,
+                        density = density
+                    )
+                }
+            }
+            if (!positioned) {
+                // 初始定位尚未完成（正在等目标页后面补出内容），用遮罩盖住列表，
+                // 避免「先看到卷首再跳到底部」的闪烁。
+                Box(
+                    Modifier.fillMaxSize().background(Color.Black),
+                    contentAlignment = androidx.compose.ui.Alignment.Center
+                ) {
+                    Text(
+                        text = "正在打开…",
+                        color = Color(0xFF9A9AA2),
+                        fontSize = 14.sp
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun PageItem(session: VolumeSession, page: ReaderPage, index: Int) {
-    val cacheKey = session.cacheKey(index)
+private fun PageItem(
+    pool: VolumePool,
+    page: FlatBook.GlobalPage,
+    scale: Float,
+    offset: Offset,
+    density: androidx.compose.ui.unit.Density
+) {
+    val cacheKey = pool.cacheKey(page.volumeIndex, page.pageInVolume)
     var bitmap by remember(cacheKey) { mutableStateOf(ComicBitmapCache.get(cacheKey)) }
+
     LaunchedEffect(cacheKey) {
         if (bitmap == null) {
-            val loaded = session.decodeAsync(index)
+            val loaded = pool.decode(page.volumeIndex, page.pageInVolume)
             if (loaded != null) bitmap = loaded
         }
     }
+
     val image = bitmap
+    val alpha by animateFloatAsState(
+        targetValue = if (image != null) 1f else 0f,
+        animationSpec = tween(FadeInMillis),
+        label = "pageFade"
+    )
+
+    val heightDp = with(density) { page.displayHeight.toDp() }
     Box(
         Modifier
             .fillMaxWidth()
-            .aspectRatio(page.width.toFloat() / page.height.toFloat())
+            .height(heightDp)
             .background(Color(0xFF101012))
     ) {
         if (image != null) {
             Image(
                 bitmap = image.asImageBitmap(),
                 contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(alpha)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
                 contentScale = ContentScale.FillWidth,
                 filterQuality = FilterQuality.Medium
             )
@@ -473,93 +548,8 @@ private fun PageItem(session: VolumeSession, page: ReaderPage, index: Int) {
     }
 }
 
-/** 单卷阅读会话：持有 ComicVolume、页尺寸、位图解码与并发去重。 */
-class VolumeSession(
-    private val repository: ComicRepository,
-    val uri: Uri,
-    private val targetWidth: Int,
-    private val scope: CoroutineScope
-) {
-    private val lock = Any()
-    private var volume: ComicVolume? = null
-    private val jobs = HashMap<Int, Deferred<Bitmap?>>()
-    private var closed = false
-
-    suspend fun open(): List<ReaderPage> = withContext(Dispatchers.IO) {
-        val opened = repository.openVolume(uri, targetWidth)
-        val result = try {
-            opened.openPages()
-        } catch (e: Exception) {
-            opened.close()
-            throw e
-        }
-        synchronized(lock) {
-            if (closed) {
-                opened.close()
-                emptyList()
-            } else {
-                volume = opened
-                Log.i("MangYueBa", "opened $uri pages=${result.size}")
-                result
-            }
-        }
-    }
-
-    fun cacheKey(index: Int): String = ComicRepository.cacheKey(uri, index)
-
-    suspend fun decodeAsync(index: Int): Bitmap? {
-        val key = cacheKey(index)
-        ComicBitmapCache.get(key)?.let { return it }
-        val job = synchronized(lock) {
-            if (closed) return null
-            jobs[index] ?: scope.async(Dispatchers.IO) {
-                ComicBitmapCache.get(key) ?: decode(index)?.also { ComicBitmapCache.put(key, it) }
-            }.also { deferred ->
-                jobs[index] = deferred
-                deferred.invokeOnCompletion { synchronized(lock) { jobs.remove(index) } }
-            }
-        }
-        return job.await()
-    }
-
-    private fun decode(index: Int): Bitmap? {
-        // 只在锁内取出当前卷，具体解码由各格式实现自行处理并发
-        val current = synchronized(lock) {
-            if (closed) return null
-            volume ?: return null
-        }
-        return current.decode(index)
-    }
-
-    fun close() {
-        val pending: List<Deferred<Bitmap?>>
-        val current: ComicVolume?
-        synchronized(lock) {
-            closed = true
-            current = volume
-            volume = null
-            pending = jobs.values.toList()
-            jobs.clear()
-        }
-        pending.forEach { it.cancel() }
-        try {
-            current?.close()
-        } catch (_: Exception) {
-            // 关闭失败不影响返回书柜
-        }
-    }
-}
-
-/** 当前卷或预开的下一卷：会话 + 已打开的页列表（预开后切卷零等待）。 */
-private data class PreparedVolume(
-    val index: Int,
-    val session: VolumeSession,
-    val pages: List<ReaderPage>
-)
-
 private data class TocEntry(val index: Int, val label: String)
 
-/** 左侧章节目录浮层：条目为卷名 + “已读/总页”；点遮罩收起，点条目跳卷。 */
 @Composable
 private fun TocOverlay(
     entries: List<TocEntry>,
@@ -580,7 +570,6 @@ private fun TocOverlay(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.45f))
             .pointerInput(Unit) {
-                // 只在未被子层（列表条目/滚动）消费时视为轻点收起；列表内滑动由列表自己处理
                 detectTapGestures { onDismiss() }
             }
     ) {
@@ -598,7 +587,7 @@ private fun TocOverlay(
             )
             Box(Modifier.fillMaxWidth().height(0.5.dp).background(Color(0xFF2A2A30)))
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                itemsIndexed(entries, key = { _, entry -> entry.index }) { _, entry ->
+                items(entries, key = { it.index }) { entry ->
                     val isCurrent = entry.index == currentIndex
                     val total = pageCounts[entry.index]
                     val read = when {
